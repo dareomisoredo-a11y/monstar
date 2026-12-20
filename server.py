@@ -88,6 +88,31 @@ PERMS = Permissions(mode=CONFIG["mode"], deny=CONFIG["deny"])
 CONFIG_LOCK = threading.Lock()
 
 
+def save_config():
+    """Persist model/mode choices back to config.json, keeping other keys."""
+    path = os.path.join(HERE, "config.json")
+    try:
+        with open(path) as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            raw = {}
+    except (OSError, json.JSONDecodeError):
+        raw = {}
+    raw["base_url"] = raw.get("base_url", CONFIG["base_url"])
+    raw["model"] = CONFIG["model"]
+    raw["mode"] = CONFIG["mode"]
+    raw.setdefault("max_retries", CONFIG["max_retries"])
+    raw.setdefault("deny", CONFIG["deny"])
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(raw, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except OSError as e:
+        print("could not save config:", e)
+
+
 def git(*args, timeout=15):
     try:
         return subprocess.run(
@@ -216,6 +241,17 @@ def db_delete_session(sid):
         try:
             conn.execute("DELETE FROM sessions WHERE id = ?", (sid,))
             conn.commit()
+        finally:
+            conn.close()
+
+
+def db_rename_session(sid, title):
+    with DB_LOCK:
+        conn = _db()
+        try:
+            cur = conn.execute("UPDATE sessions SET title = ? WHERE id = ?", (title, sid))
+            conn.commit()
+            return cur.rowcount > 0
         finally:
             conn.close()
 
@@ -1437,6 +1473,32 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error("a turn is already running in this session", 409)
             return self._json({"ok": True})
 
+        m = re.match(r"^/api/sessions/([A-Za-z0-9_-]+)/rename$", path)
+        if m:
+            sid = m.group(1)
+            if not db_get_session(sid):
+                return self._error("session not found", 404)
+            title = " ".join(str(body.get("title") or "").split()).strip()[:120]
+            if not title:
+                return self._error("title is required", 400)
+            db_rename_session(sid, title)
+            with RUNTIMES_LOCK:
+                rt = RUNTIMES.get(sid)
+                if rt:
+                    rt.title = title
+            return self._json({"ok": True, "session": {"id": sid, "title": title}})
+
+        if path == "/api/reveal":
+            rel = str(body.get("path") or "")
+            full, _rel_norm = safe_workspace_path(rel)
+            if not full or not os.path.exists(full):
+                return self._error("file not found", 404)
+            try:
+                subprocess.Popen(["/usr/bin/open", "-R", full])
+            except OSError as e:
+                return self._error("could not reveal in Finder: %s" % e, 500)
+            return self._json({"ok": True})
+
         m = re.match(r"^/api/sessions/([A-Za-z0-9_-]+)/approve$", path)
         if m:
             sid = m.group(1)
@@ -1475,6 +1537,8 @@ class Handler(BaseHTTPRequestHandler):
                                 rt.agent.llm.model = model
                             except Exception:
                                 pass
+                if "mode" in body or "model" in body:
+                    save_config()
             return self._json(config_payload())
 
         return self._error("not found", 404)

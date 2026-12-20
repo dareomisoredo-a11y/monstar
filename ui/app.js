@@ -611,6 +611,10 @@ import {
     function previewMarkdown(path) {
       const lower = path.toLowerCase();
       if (!(lower.endsWith(".md") || lower.endsWith(".markdown"))) return false;
+      current = { kind: "md", path: path };
+      input.value = path;
+      if (fileSel) fileSel.value = path;
+      setEmpty(false);
       apiJSON("/api/file?path=" + encodeURIComponent(path)).then(function (data) {
         const dark = root.getAttribute("data-theme") === "dark";
         const css = dark
@@ -619,11 +623,8 @@ import {
         frame.removeAttribute("src");
         frame.srcdoc = "<!doctype html><html><head><meta charset='utf-8'><style>" + css +
           "</style></head><body>" + renderMarkdown(data.content || "") + "</body></html>";
-        current = { kind: "md", path: path };
-        input.value = path;
-        if (fileSel) fileSel.value = path;
-        setEmpty(false);
       }).catch(function (e) {
+        if (current && current.kind === "md" && current.path === path) current = null;
         showPreviewNotice("Could not preview " + path + ": " + (e.message || e));
       });
       return true;
@@ -803,6 +804,298 @@ import {
   }
 
   /* ======================================================================
+     Context menus, dialogs, clipboard, toasts
+     ====================================================================== */
+  function toast(message, kind) {
+    const host = $("toastHost");
+    if (!host) return;
+    const el = document.createElement("div");
+    el.className = "toast" + (kind === "err" ? " err" : "");
+    el.textContent = message;
+    host.appendChild(el);
+    setTimeout(function () {
+      el.classList.add("leaving");
+      setTimeout(function () { el.remove(); }, 200);
+    }, 1700);
+  }
+
+  async function copyText(text, label) {
+    const str = String(text == null ? "" : text);
+    if (!str) { toast("Nothing to copy"); return; }
+    let ok = false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(str);
+        ok = true;
+      }
+    } catch (e) { ok = false; }
+    if (!ok) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = str;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        ta.style.top = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, ta.value.length);
+        ok = document.execCommand("copy");
+        ta.remove();
+      } catch (e) { ok = false; }
+    }
+    toast(ok ? ((label || "Text") + " copied") : "Could not copy to clipboard", ok ? "" : "err");
+  }
+
+  function showDialog(opts) {
+    opts = opts || {};
+    return new Promise(function (resolve) {
+      const overlay = document.createElement("div");
+      overlay.className = "modal-overlay";
+      const box = document.createElement("div");
+      box.className = "modal";
+      box.setAttribute("role", "dialog");
+      box.setAttribute("aria-modal", "true");
+
+      const title = document.createElement("div");
+      title.className = "modal-title";
+      title.textContent = opts.title || "";
+      box.appendChild(title);
+
+      if (opts.message) {
+        const message = document.createElement("div");
+        message.className = "modal-message";
+        message.textContent = opts.message;
+        box.appendChild(message);
+      }
+
+      let input = null;
+      if (opts.input !== undefined && opts.input !== null) {
+        input = document.createElement("input");
+        input.type = "text";
+        input.className = "modal-input";
+        input.value = String(opts.input);
+        input.maxLength = opts.maxLength || 120;
+        input.spellcheck = false;
+        input.autocomplete = "off";
+        box.appendChild(input);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "modal-actions";
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "btn";
+      cancel.textContent = opts.cancelLabel || "Cancel";
+      const confirm = document.createElement("button");
+      confirm.type = "button";
+      confirm.className = "btn " + (opts.danger ? "danger" : "approve");
+      confirm.textContent = opts.confirmLabel || "OK";
+      actions.appendChild(cancel);
+      actions.appendChild(confirm);
+      box.appendChild(actions);
+      overlay.appendChild(box);
+
+      let done = false;
+      function finish(value) {
+        if (done) return;
+        done = true;
+        document.removeEventListener("keydown", onKey, true);
+        overlay.remove();
+        resolve(value);
+      }
+      function cancelValue() { finish(input ? null : false); }
+      function submit() {
+        if (input) {
+          const v = input.value.trim();
+          if (!v) { input.focus(); return; }
+          finish(v);
+        } else {
+          finish(true);
+        }
+      }
+      function onKey(e) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          cancelValue();
+        } else if (e.key === "Enter" && input && e.target === input) {
+          e.preventDefault();
+          submit();
+        }
+      }
+      cancel.addEventListener("click", cancelValue);
+      confirm.addEventListener("click", submit);
+      overlay.addEventListener("mousedown", function (e) {
+        if (e.target === overlay) cancelValue();
+      });
+      document.addEventListener("keydown", onKey, true);
+      document.body.appendChild(overlay);
+      setTimeout(function () {
+        if (input) { input.focus(); input.select(); }
+        else if (opts.danger) cancel.focus();
+        else confirm.focus();
+      }, 0);
+    });
+  }
+
+  function closeContextMenu() {
+    const menu = $("contextMenu");
+    if (menu && !menu.hidden) {
+      menu.hidden = true;
+      menu.innerHTML = "";
+    }
+  }
+
+  function openContextMenu(ev, rawItems) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    hideMention();
+    const am = $("attachMenu");
+    if (am) {
+      am.hidden = true;
+      const ab = $("attachBtn");
+      if (ab) ab.setAttribute("aria-expanded", "false");
+    }
+    const menu = $("contextMenu");
+    if (!menu) return;
+    const items = [];
+    (rawItems || []).forEach(function (it) {
+      if (!it) return;
+      if (it === "-" || it.sep) {
+        if (items.length && items[items.length - 1] !== "-") items.push("-");
+        return;
+      }
+      if (it.hidden) return;
+      items.push(it);
+    });
+    while (items.length && items[items.length - 1] === "-") items.pop();
+    menu.innerHTML = "";
+    items.forEach(function (it) {
+      if (it === "-") {
+        const sep = document.createElement("div");
+        sep.className = "ctx-sep";
+        menu.appendChild(sep);
+        return;
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ctx-item" + (it.danger ? " danger" : "");
+      btn.setAttribute("role", "menuitem");
+      btn.textContent = it.label;
+      btn.addEventListener("click", function (e) {
+        e.stopPropagation();
+        closeContextMenu();
+        try {
+          const r = it.action && it.action();
+          if (r && typeof r.catch === "function") r.catch(function (err) { toast(err.message || String(err), "err"); });
+        } catch (err) {
+          toast(err.message || String(err), "err");
+        }
+      });
+      menu.appendChild(btn);
+    });
+    if (!items.length) return;
+    menu.hidden = false;
+    const rect = menu.getBoundingClientRect();
+    let x = ev.clientX;
+    let y = ev.clientY;
+    if (x + rect.width > window.innerWidth - 6) x = Math.max(6, window.innerWidth - rect.width - 6);
+    if (y + rect.height > window.innerHeight - 6) y = Math.max(6, window.innerHeight - rect.height - 6);
+    menu.style.left = Math.max(6, x) + "px";
+    menu.style.top = Math.max(6, y) + "px";
+    const first = menu.querySelector(".ctx-item");
+    if (first) { try { first.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }
+  }
+
+  function messagePlainText(msgEl, includeThinking) {
+    const body = msgEl.querySelector(".msg-body");
+    if (!body) return "";
+    const parts = [];
+    body.childNodes.forEach(function (node) {
+      if (node.nodeType === 3) {
+        const t = node.textContent.trim();
+        if (t) parts.push(t);
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      if (!includeThinking && node.classList.contains("thinking")) return;
+      const t = (node.innerText || node.textContent || "").trim();
+      if (t) parts.push(t);
+    });
+    return parts.join("\n\n").trim();
+  }
+
+  function messageMarkdownText(msgEl) {
+    const body = msgEl.querySelector(".msg-body");
+    if (!body) return "";
+    const blocks = Array.from(body.querySelectorAll(".md"));
+    if (!blocks.length) return messagePlainText(msgEl, false);
+    return blocks.map(function (b) { return b.dataset.raw || (b.innerText || b.textContent || ""); })
+      .join("\n\n").trim();
+  }
+
+  function toolOutputText(toolEl) {
+    const body = toolEl.querySelector(".tool-body");
+    if (!body) return "";
+    const pres = Array.from(body.querySelectorAll("pre"));
+    if (pres.length) return pres.map(function (p) { return p.textContent || ""; }).join("\n\n").trim();
+    return (body.innerText || body.textContent || "").trim();
+  }
+
+  function openFileInFilesTab(path) {
+    if (!isPanelVisible("inspector")) setPanel("inspector", true);
+    const tab = document.querySelector('#inspectorTabs .tab[data-tab="files"]');
+    if (tab) tab.click();
+    return openFile(path);
+  }
+
+  function openInPreview(path) {
+    if (!isPanelVisible("inspector")) setPanel("inspector", true);
+    const tab = document.querySelector('#inspectorTabs .tab[data-tab="preview"]');
+    if (tab) tab.click();
+    const sel = $("previewFileSelect");
+    if (sel) {
+      let opt = Array.from(sel.options).find(function (o) { return o.value === path; });
+      if (!opt) {
+        opt = document.createElement("option");
+        opt.value = path;
+        opt.textContent = path;
+        sel.appendChild(opt);
+      }
+      sel.value = path;
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+      return;
+    }
+    const inp = $("previewUrl");
+    if (inp) inp.value = path;
+    const go = $("previewGo");
+    if (go) go.click();
+  }
+
+  function workspaceAbsPath(rel) {
+    const ws = (state.config && state.config.workspace) || "";
+    if (!ws) return rel;
+    return ws.replace(/\/+$/, "") + "/" + String(rel || "").replace(/^\/+/, "");
+  }
+
+  function insertMentionIntoComposer(path) {
+    const input = $("composerInput");
+    if (!input) return;
+    const start = input.selectionStart == null ? input.value.length : input.selectionStart;
+    const end = input.selectionEnd == null ? start : input.selectionEnd;
+    const before = input.value.slice(0, start);
+    const after = input.value.slice(end);
+    const needsSpace = before.length > 0 && !/\s$/.test(before);
+    const insert = (needsSpace ? " " : "") + "@" + path + " ";
+    input.value = before + insert + after;
+    const pos = before.length + insert.length;
+    try { input.setSelectionRange(pos, pos); } catch (e) { /* ignore */ }
+    input.focus();
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  /* ======================================================================
      Transcript: history rendering + live turn rendering
      ====================================================================== */
   const transcript = $("transcript");
@@ -853,6 +1146,7 @@ import {
       block.el.classList.remove("streaming");
       if (block.raw && block.raw.trim()) {
         block.el.classList.add("done");
+        block.el.dataset.raw = block.raw;
         block.el.innerHTML = renderMarkdown(block.raw);
       } else {
         block.el.remove();
@@ -907,6 +1201,7 @@ import {
     if (!text) return;
     const div = document.createElement("div");
     div.className = "md";
+    div.dataset.raw = text;
     div.innerHTML = renderMarkdown(text);
     body.appendChild(div);
     scrollToBottom();
@@ -970,6 +1265,8 @@ import {
 
   function setToolCardResult(card, result, name, args) {
     const resStr = String(result == null ? "" : result);
+    card._toolResult = resStr;
+    if (args) card._toolArgs = args;
     const denied = /^DENIED/i.test(resStr);
     const failed = denied || /^ERROR/i.test(resStr) || /\(exit code: [1-9]\d*\)/.test(resStr);
     const status = card.querySelector(".tool-status");
@@ -984,6 +1281,9 @@ import {
     const card = document.createElement("div");
     card.className = "tool";
     card.dataset.open = "true";
+    card._toolName = name;
+    card._toolArgs = args || {};
+    card._toolResult = result;
     card.innerHTML =
       '<button class="tool-head">' +
         '<span class="tool-icon">' + toolIcon(name) + '</span>' +
@@ -1388,6 +1688,7 @@ import {
     list.innerHTML = "";
     state.sessions.forEach(function (s) {
       const li = document.createElement("li");
+      li.dataset.id = s.id;
       if (s.id === state.activeId) li.classList.add("active");
       const running = !!s.running || (s.id === state.activeId && state.running);
       li.innerHTML = '<span class="s-dot ' + (running ? "ok" : "idle") + '"></span>' +
@@ -1397,12 +1698,107 @@ import {
       li.addEventListener("click", function () {
         if (s.id !== state.activeId) selectSession(s.id);
       });
+      li.addEventListener("contextmenu", function (e) {
+        openContextMenu(e, sessionContextItems(s));
+      });
       list.appendChild(li);
     });
     if (state.activeId) {
       const active = state.sessions.find(function (s) { return s.id === state.activeId; });
       if (active) $("sessionTitle").textContent = active.title || "New session";
     }
+  }
+
+  function sessionContextItems(s) {
+    const active = s.id === state.activeId;
+    return [
+      { label: "Open", hidden: active, action: function () { return selectSession(s.id); } },
+      { label: "Rename…", action: function () { return renameSession(s); } },
+      { label: "Copy title", action: function () { return copyText(s.title || "New session", "Title"); } },
+      "-",
+      { label: "Delete session…", danger: true, action: function () { return deleteSession(s); } },
+    ];
+  }
+
+  async function renameSession(s) {
+    const current = (state.sessions.find(function (x) { return x.id === s.id; }) || s).title || "";
+    const next = await showDialog({
+      title: "Rename session",
+      message: "Give this conversation a new name.",
+      input: current,
+      confirmLabel: "Rename",
+      maxLength: 120,
+    });
+    if (next == null) return;
+    const title = String(next).trim().slice(0, 120);
+    if (!title || title === current) return;
+    try {
+      await apiJSON("/api/sessions/" + s.id + "/rename", { method: "POST", body: { title: title } });
+    } catch (e) {
+      toast("Could not rename: " + (e.message || e), "err");
+      return;
+    }
+    const item = state.sessions.find(function (x) { return x.id === s.id; });
+    if (item) item.title = title;
+    if (s.id === state.activeId) $("sessionTitle").textContent = title;
+    renderSessions();
+    toast("Session renamed");
+  }
+
+  async function deleteWithRetry(sid) {
+    try {
+      return await apiJSON("/api/sessions/" + sid, { method: "DELETE" });
+    } catch (e) {
+      if (!/running/i.test(e.message || "")) throw e;
+      await apiJSON("/api/sessions/" + sid + "/cancel", { method: "POST", body: {} });
+      for (let i = 0; i < 20; i++) {
+        await new Promise(function (r) { setTimeout(r, 100); });
+        try {
+          return await apiJSON("/api/sessions/" + sid, { method: "DELETE" });
+        } catch (e2) {
+          if (!/running/i.test(e2.message || "")) throw e2;
+        }
+      }
+      throw e;
+    }
+  }
+
+  async function deleteSession(s) {
+    const ok = await showDialog({
+      title: "Delete session?",
+      message: "“" + (s.title || "New session") + "” will be permanently deleted. This cannot be undone.",
+      confirmLabel: "Delete",
+      danger: true,
+    });
+    if (!ok) return;
+    const wasActive = s.id === state.activeId;
+    if (wasActive && state.running) {
+      try { await apiJSON("/api/sessions/" + s.id + "/cancel", { method: "POST", body: {} }); } catch (e) { /* ignore */ }
+      abortStream();
+      setRunningUI(false);
+    }
+    try {
+      await deleteWithRetry(s.id);
+    } catch (e) {
+      toast("Could not delete: " + (e.message || e), "err");
+      return;
+    }
+    if (wasActive) {
+      state.activeId = null;
+      abortStream();
+      setRunningUI(false);
+    }
+    await loadSessions();
+    if (wasActive) {
+      if (state.sessions.length) {
+        await selectSession(state.sessions[0].id);
+      } else {
+        const data = await apiJSON("/api/sessions", { method: "POST", body: {} });
+        await loadSessions();
+        await selectSession(data.session.id);
+      }
+    }
+    toast("Session deleted");
   }
 
   async function createSession() {
@@ -1466,6 +1862,12 @@ import {
       rm.addEventListener("click", function () {
         state.attachments.splice(idx, 1);
         renderAttachChips();
+      });
+      chip.addEventListener("contextmenu", function (e) {
+        openContextMenu(e, [
+          { label: "Copy file path", action: function () { return copyText(a.path, "Path"); } },
+          { label: "Remove attachment", action: function () { state.attachments.splice(idx, 1); renderAttachChips(); } },
+        ]);
       });
       chip.appendChild(nameSpan);
       chip.appendChild(rm);
@@ -1845,6 +2247,31 @@ import {
       } else {
         row.addEventListener("click", function () { openFile(node.path); });
       }
+      row.addEventListener("contextmenu", function (e) {
+        const items = [];
+        if (isDir) {
+          const collapsedNow = collapsedDirs.has(node.path);
+          items.push({
+            label: collapsedNow ? "Expand folder" : "Collapse folder",
+            action: function () {
+              if (collapsedNow) collapsedDirs.delete(node.path);
+              else collapsedDirs.add(node.path);
+              renderTree();
+            },
+          });
+          items.push("-");
+        } else {
+          const previewable = /\.(html?|md|markdown)$/i.test(node.name);
+          items.push({ label: "Open", action: function () { return openFile(node.path); } });
+          items.push({ label: "Preview", hidden: !previewable, action: function () { openInPreview(node.path); } });
+          items.push({ label: "Mention in chat", action: function () { insertMentionIntoComposer(node.path); } });
+          items.push("-");
+        }
+        items.push({ label: "Copy relative path", action: function () { return copyText(node.path, "Path"); } });
+        items.push({ label: "Copy absolute path", action: function () { return copyText(workspaceAbsPath(node.path), "Path"); } });
+        items.push({ label: "Reveal in Finder", action: function () { return apiJSON("/api/reveal", { method: "POST", body: { path: node.path } }); } });
+        openContextMenu(e, items);
+      });
       host.appendChild(row);
     });
   }
@@ -1985,6 +2412,131 @@ import {
   }
 
   /* ======================================================================
+     App-wide context menus (messages, tools, terminal, diffs, chips)
+     ====================================================================== */
+  function initContextMenuSystem() {
+    document.addEventListener("contextmenu", closeContextMenu, true);
+    document.addEventListener("click", function (e) {
+      const menu = $("contextMenu");
+      if (menu && !menu.hidden && !menu.contains(e.target)) closeContextMenu();
+    });
+    document.addEventListener("keydown", function (e) {
+      const menu = $("contextMenu");
+      if (!menu || menu.hidden) return;
+      const btns = Array.from(menu.querySelectorAll(".ctx-item"));
+      if (!btns.length) return;
+      const idx = btns.indexOf(document.activeElement);
+      if (e.key === "ArrowDown") { e.preventDefault(); btns[(idx + 1) % btns.length].focus(); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); btns[(idx - 1 + btns.length) % btns.length].focus(); }
+      else if (e.key === "Escape") { e.preventDefault(); closeContextMenu(); }
+      else if (e.key === "Tab") { closeContextMenu(); }
+    }, true);
+    window.addEventListener("blur", closeContextMenu);
+    window.addEventListener("resize", closeContextMenu);
+
+    transcript.addEventListener("contextmenu", function (e) {
+      if (e.target.closest("input, textarea, [contenteditable='true']")) return;
+      const msg = e.target.closest(".msg");
+      if (!msg) return;
+      const pre = e.target.closest("pre");
+      const tool = e.target.closest(".tool");
+      const thinking = e.target.closest(".thinking");
+      const isUser = msg.classList.contains("user");
+      const items = [];
+
+      if (thinking && !pre && !tool) {
+        const tb = thinking.querySelector(".thinking-body");
+        if (tb) items.push({ label: "Copy thinking", action: function () { return copyText(tb.innerText || tb.textContent, "Thinking"); } });
+        items.push("-");
+      }
+      if (tool) {
+        const name = tool._toolName || ((tool.querySelector(".tool-name") || {}).textContent || "tool");
+        const args = tool._toolArgs || {};
+        if (name === "run_shell" && args.command) {
+          items.push({ label: "Copy command", action: function () { return copyText(String(args.command), "Command"); } });
+        }
+        if (name === "write_file" && args.content != null) {
+          items.push({ label: "Copy file content", action: function () { return copyText(String(args.content), "File content"); } });
+        }
+        if (args.path) {
+          items.push({ label: "Open file", action: function () { return openFileInFilesTab(String(args.path)); } });
+          items.push({ label: "Copy path", action: function () { return copyText(String(args.path), "Path"); } });
+        }
+        const out = toolOutputText(tool);
+        if (out) items.push({ label: "Copy output", action: function () { return copyText(out, "Output"); } });
+        items.push("-");
+      } else if (pre) {
+        const codeEl = pre.querySelector("code") || pre;
+        items.push({ label: "Copy code", action: function () { return copyText(pre.innerText || codeEl.textContent, "Code"); } });
+        items.push("-");
+      }
+
+      if (!isUser) {
+        const response = messagePlainText(msg, false);
+        if (response) items.push({ label: "Copy response", action: function () { return copyText(response, "Response"); } });
+        if (msg.querySelector(".md")) {
+          const md = messageMarkdownText(msg);
+          if (md) items.push({ label: "Copy as Markdown", action: function () { return copyText(md, "Markdown"); } });
+        }
+        if (msg.querySelector(".thinking")) {
+          const withThinking = messagePlainText(msg, true);
+          if (withThinking && withThinking !== response) {
+            items.push({ label: "Copy response with thinking", action: function () { return copyText(withThinking, "Response"); } });
+          }
+        }
+      } else {
+        const text = messagePlainText(msg, true);
+        if (text) items.push({ label: "Copy message", action: function () { return copyText(text, "Message"); } });
+      }
+      openContextMenu(e, items);
+    });
+
+    const termHost = $("terminal");
+    if (termHost) {
+      termHost.addEventListener("contextmenu", function (e) {
+        const selection = term ? term.getSelection() : "";
+        const items = [];
+        if (selection) items.push({ label: "Copy selection", action: function () { return copyText(selection, "Selection"); } });
+        items.push({ label: "Paste", action: async function () {
+          let text = "";
+          try {
+            if (!navigator.clipboard || !navigator.clipboard.readText) throw new Error("Clipboard unavailable");
+            text = await navigator.clipboard.readText();
+          } catch (err) {
+            toast("Use ⌘V in the terminal to paste", "err");
+            if (term) term.focus();
+            return;
+          }
+          if (!text) return;
+          if (termExited || !termReady) await connectTerminal();
+          await termPost("/api/terminal/input", { data: text });
+          if (term) term.focus();
+        } });
+        items.push("-");
+        items.push({ label: "Clear terminal", action: function () { if (term) { term.clear(); term.focus(); } } });
+        openContextMenu(e, items);
+      });
+    }
+
+    const diffHost = $("diffContainer");
+    if (diffHost) {
+      diffHost.addEventListener("contextmenu", function (e) {
+        const block = e.target.closest(".diff-file-block");
+        if (!block) return;
+        const fileEl = block.querySelector(".diff-file");
+        const path = fileEl ? fileEl.textContent : "";
+        if (!path) return;
+        openContextMenu(e, [
+          { label: "Open file", action: function () { return openFileInFilesTab(path); } },
+          { label: "Copy path", action: function () { return copyText(path, "Path"); } },
+          "-",
+          { label: "Copy diff", action: function () { return copyText(block.innerText || block.textContent, "Diff"); } },
+        ]);
+      });
+    }
+  }
+
+  /* ======================================================================
      Boot
      ====================================================================== */
   function showOffline(err) {
@@ -2039,6 +2591,17 @@ import {
     initEditor();
     initComposer();
     initModeControls();
+    initContextMenuSystem();
+
+    const sessionChip = document.querySelector(".session-chip");
+    if (sessionChip) {
+      sessionChip.title = "Right-click for rename / delete";
+      sessionChip.addEventListener("contextmenu", function (e) {
+        const s = state.sessions.find(function (x) { return x.id === state.activeId; });
+        if (!s) return;
+        openContextMenu(e, sessionContextItems(s));
+      });
+    }
 
     transcript.addEventListener("click", function (e) {
       const head = e.target.closest(".tool-head");
