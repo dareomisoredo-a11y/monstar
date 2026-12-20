@@ -68,11 +68,21 @@
 
       <div class="composer">
         <div id="mentionPopup" class="mention-popup" hidden></div>
+        <div id="attachMenu" class="attach-menu" role="menu" aria-label="Attach" hidden>
+          <button type="button" class="attach-option" data-kind="image" role="menuitem">
+            <span class="ao-icon">🖼</span>
+            <span class="ao-text"><span class="ao-label">Image</span><span class="ao-hint">PNG, JPG, GIF, WebP</span></span>
+          </button>
+          <button type="button" class="attach-option" data-kind="file" role="menuitem">
+            <span class="ao-icon">📄</span>
+            <span class="ao-text"><span class="ao-label">File</span><span class="ao-hint">Any file up to 20 MB</span></span>
+          </button>
+        </div>
         <div id="attachChips" class="attach-chips"></div>
         <textarea id="composerInput" rows="1" placeholder="Ask Monstar to build, fix, or explain…"></textarea>
         <input type="file" id="attachInput" multiple hidden>
         <div class="composer-bar">
-          <button class="ghost" id="attachBtn" title="Attach files">📎</button>
+          <button class="ghost" id="attachBtn" title="Attach files" aria-haspopup="menu" aria-expanded="false">📎</button>
           <button class="ghost" id="mentionBtn" title="Mention a file">@</button>
           <span class="hint">Enter to send · Shift+Enter for newline</span>
           <span class="mode-pill" id="modePill">ask</span>

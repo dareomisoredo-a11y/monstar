@@ -1722,13 +1722,41 @@ import {
 
     const attachBtn = $("attachBtn");
     const attachInput = $("attachInput");
-    if (attachBtn && attachInput) {
-      attachBtn.addEventListener("click", function () {
+    const attachMenu = $("attachMenu");
+    function closeAttachMenu() {
+      if (!attachMenu) return;
+      attachMenu.hidden = true;
+      if (attachBtn) attachBtn.setAttribute("aria-expanded", "false");
+    }
+    if (attachBtn && attachInput && attachMenu) {
+      attachBtn.addEventListener("click", function (e) {
+        e.stopPropagation();
+        hideMention();
+        attachMenu.hidden = !attachMenu.hidden;
+        attachBtn.setAttribute("aria-expanded", attachMenu.hidden ? "false" : "true");
+      });
+      attachMenu.addEventListener("click", function (e) {
+        const opt = e.target.closest(".attach-option");
+        if (!opt) return;
+        const kind = opt.getAttribute("data-kind");
+        attachInput.accept = kind === "image" ? "image/*" : "";
         attachInput.value = "";
+        closeAttachMenu();
         attachInput.click();
       });
       attachInput.addEventListener("change", function () {
         if (attachInput.files && attachInput.files.length) uploadAttachments(attachInput.files);
+      });
+      document.addEventListener("click", function (e) {
+        if (attachMenu.hidden) return;
+        if (attachMenu.contains(e.target) || attachBtn.contains(e.target)) return;
+        closeAttachMenu();
+      });
+      document.addEventListener("keydown", function (e) {
+        if (e.key === "Escape" && !attachMenu.hidden) {
+          closeAttachMenu();
+          attachBtn.focus();
+        }
       });
     }
 
