@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="monstar-token" content="">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monstar</title>
+<link rel="stylesheet" href="vendor/xterm/xterm.css">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app" id="app">
+
+  <header class="header">
+    <div class="brand"><span class="logo">◈</span><span class="brand-name">Monstar</span></div>
+    <div class="session-chip"><span class="dot ok" id="sessionDot"></span><span id="sessionTitle">New session</span></div>
+    <div class="spacer"></div>
+    <label class="field">
+      <span>Model</span>
+      <select id="modelSelect">
+        <option>qwen3.8-27b-mlx</option>
+      </select>
+    </label>
+    <label class="field">
+      <span>Mode</span>
+      <select id="modeSelect">
+        <option value="read-only">read-only</option>
+        <option value="ask" selected>ask</option>
+        <option value="auto">auto</option>
+      </select>
+    </label>
+    <div class="meter" title="Rough context usage (chars / 4 vs 32k)">
+      <div class="meter-bar"><div class="meter-fill" id="meterFill" style="width:0%"></div></div>
+      <span class="meter-label" id="meterLabel">0%</span>
+    </div>
+    <div class="layout-controls">
+      <button class="icon-btn on" id="toggleSidebar" title="Toggle sidebar (⌘B)">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+      </button>
+      <button class="icon-btn on" id="toggleInspector" title="Toggle right panel (⌘⇧B)">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
+      </button>
+      <button class="icon-btn on" id="toggleTerminal" title="Toggle terminal (⌘J)">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="3" y1="15" x2="21" y2="15"/></svg>
+      </button>
+    </div>
+    <button id="themeToggle" class="icon-btn" title="Toggle light / dark">🌙</button>
+  </header>
+
+  <div class="body">
+    <aside class="sidebar">
+      <button class="new-session" id="newSessionBtn">＋ New session</button>
+      <div class="side-label">Sessions</div>
+      <ul class="session-list" id="sessionList"></ul>
+      <div class="side-foot">
+        <div class="repo" id="repoLabel"><span class="dot ok"></span>monstar · main</div>
+      </div>
+    </aside>
+
+    <div class="resizer v" data-resize="sidebar"></div>
+
+    <main class="chat">
+      <div class="transcript" id="transcript"></div>
+
+      <div class="composer">
+        <textarea id="composerInput" rows="1" placeholder="Ask Monstar to build, fix, or explain…"></textarea>
+        <div class="composer-bar">
+          <button class="ghost" title="Attach">📎</button>
+          <button class="ghost" title="Mention file">@</button>
+          <span class="hint">Enter to send · Shift+Enter for newline</span>
+          <span class="mode-pill" id="modePill">ask</span>
+          <button class="send" id="sendBtn" title="Send">↑</button>
+        </div>
+      </div>
+    </main>
+
+    <div class="resizer v" data-resize="inspector"></div>
+
+    <section class="inspector">
+      <div class="tabs" id="inspectorTabs">
+        <button class="tab active" data-tab="files">Files</button>
+        <button class="tab" data-tab="changes">Changes</button>
+        <button class="tab" data-tab="preview">Preview</button>
+        <button class="tab" data-tab="browser">Browser</button>
+        <button class="tab" data-tab="settings">Settings</button>
+      </div>
+      <div class="tab-panels">
+        <div class="panel active" data-panel="files">
+          <div class="file-tree" id="fileTree"></div>
+          <div class="editor-wrap"><div id="editor"></div></div>
+        </div>
+
+        <div class="panel" data-panel="changes">
+          <div class="diff-view" id="diffContainer"></div>
+        </div>
+
+        <div class="panel" data-panel="preview">
+          <div class="preview-empty">Preview appears here when a dev server is running.</div>
+        </div>
+
+        <div class="panel" data-panel="browser">
+          <div class="browser-bar">
+            <input id="browserUrl" type="text" value="browser-home.html" placeholder="localhost:3000 or example.com" spellcheck="false" autocomplete="off" />
+            <button id="browserGo" class="btn">Go</button>
+            <button id="browserOpenExt" class="btn icon-only" title="Open current page in your system browser">↗</button>
+          </div>
+          <div id="browserNotice" class="browser-notice" hidden></div>
+          <iframe id="browserFrame" src="browser-home.html" title="In-app browser" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals"></iframe>
+        </div>
+
+        <div class="panel" data-panel="settings">
+          <div class="settings-list">
+            <div class="setting-row">
+              <div class="setting-text">
+                <div class="setting-title">Show model thinking</div>
+                <div class="setting-sub">Display the model's reasoning as it responds.</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="thinkingToggle">
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="setting-row">
+              <div class="setting-text">
+                <div class="setting-title">Theme</div>
+                <div class="setting-sub">Light or dark appearance.</div>
+              </div>
+              <select id="themeSelect">
+                <option value="dark">Dark</option>
+                <option value="light">Light</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <div class="setting-text">
+                <div class="setting-title">Browser internet access</div>
+                <div class="setting-sub">Off = local files and localhost only. Ask = confirm each new site. On = allow any website. Local dev servers always work.</div>
+              </div>
+              <select id="browserInternet">
+                <option value="off" selected>Off</option>
+                <option value="ask">Ask</option>
+                <option value="on">On</option>
+              </select>
+            </div>
+            <div class="setting-row" id="allowRow" hidden>
+              <div class="setting-text">
+                <div class="setting-title">Remembered sites</div>
+                <div class="setting-sub" id="allowSub"></div>
+              </div>
+              <button class="btn" id="clearAllow">Clear</button>
+            </div>
+            <div class="setting-row">
+              <div class="setting-text">
+                <div class="setting-title">Permission mode</div>
+                <div class="setting-sub">How Monstar handles writes and shell commands.</div>
+              </div>
+              <select id="modeSelect2">
+                <option value="read-only">read-only</option>
+                <option value="ask" selected>ask</option>
+                <option value="auto">auto</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <div class="setting-text">
+                <div class="setting-title">Workspace</div>
+                <div class="setting-sub" id="settingsWorkspace">—</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div class="resizer h" data-resize="terminal"></div>
+
+  <section class="terminal">
+    <div class="term-head"><span>Terminal</span><span class="term-hint">zsh — Monstar</span></div>
+    <div id="terminal"></div>
+  </section>
+
+</div>
+
+<script src="vendor/xterm/xterm.js"></script>
+<script src="vendor/xterm/addon-fit.js"></script>
+<script src="vendor/marked/marked.min.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -210,6 +210,10 @@ class Agent:
         for _ in range(MAX_STEPS_PER_TURN):
             msg = self.llm.message(self.messages, tools=TOOLS)
 
+            reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+            if reasoning:
+                self.emit({"type": "reasoning", "text": str(reasoning)})
+
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
                 content = msg.get("content") or ""
