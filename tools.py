@@ -1,10 +1,25 @@
 """Tool implementations for the agent. All paths are relative to the process cwd."""
 
 import os
+import re
 import subprocess
 
 MAX_READ_LINES = 2000
 MAX_OUTPUT_CHARS = 8000
+MAX_LIST_ENTRIES = 2000
+MAX_SEARCH_RESULTS = 100
+
+SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
+
+# Risk class per tool, used by the permission policy.
+RISK = {
+    "read_file": "read",
+    "list_files": "read",
+    "search_files": "read",
+    "write_file": "write",
+    "edit_file": "write",
+    "run_shell": "exec",
+}
 
 
 def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
@@ -76,3 +91,62 @@ def run_shell(command: str, timeout: int = 120) -> str:
     if proc.stderr:
         parts.append(f"stderr:\n{_truncate(proc.stderr)}")
     return "\n".join(parts)
+
+
+def list_files(path: str = ".", depth: int = 2) -> str:
+    """List files under a directory, up to `depth` levels deep."""
+    try:
+        base = os.path.abspath(os.path.expanduser(path))
+    except OSError as e:
+        return f"ERROR: {e}"
+    if not os.path.isdir(base):
+        return f"ERROR: not a directory: {path}"
+
+    base_depth = base.rstrip(os.sep).count(os.sep)
+    out = []
+    for root, dirs, files in os.walk(base):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        cur_depth = root.rstrip(os.sep).count(os.sep) - base_depth
+        if cur_depth >= depth:
+            dirs[:] = []
+        rel = os.path.relpath(root, base)
+        prefix = "" if rel == "." else rel + "/"
+        for name in sorted(files):
+            out.append(prefix + name)
+            if len(out) >= MAX_LIST_ENTRIES:
+                out.append(f"... [truncated at {MAX_LIST_ENTRIES} entries]")
+                return "\n".join(out)
+    return "\n".join(out) if out else "(empty)"
+
+
+def search_files(pattern: str, path: str = ".", max_results: int = MAX_SEARCH_RESULTS) -> str:
+    """Search file contents under a directory with a regular expression."""
+    try:
+        rx = re.compile(pattern)
+    except re.error as e:
+        return f"ERROR: bad regex {pattern!r}: {e}"
+
+    base = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isdir(base):
+        return f"ERROR: not a directory: {path}"
+
+    hits = []
+    for root, dirs, files in os.walk(base):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for name in files:
+            fp = os.path.join(root, name)
+            try:
+                if os.path.getsize(fp) > 2_000_000:
+                    continue
+                with open(fp, "r", errors="ignore") as f:
+                    for lineno, line in enumerate(f, 1):
+                        if rx.search(line):
+                            rel = os.path.relpath(fp, base)
+                            hits.append(f"{rel}:{lineno}: {line.rstrip()[:200]}")
+                            if len(hits) >= max_results:
+                                hits.append(f"... [stopped at {max_results} matches]")
+                                return "\n".join(hits)
+            except (OSError, UnicodeDecodeError):
+                continue
+
+    return "\n".join(hits) if hits else f"No matches for {pattern!r} under {path}"

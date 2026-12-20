@@ -1,4 +1,16 @@
 {
   "base_url": "http://127.0.0.1:1234/v1",
-  "model": "qwen3.8-27b-mlx"
+  "model": "qwen3.8-27b-mlx",
+  "mode": "ask",
+  "max_retries": 3,
+  "deny": [
+    ".env",
+    "**/.env",
+    "**/*.env",
+    "**/secrets*",
+    "**/.git/**",
+    "**/.ssh/**",
+    "**/id_rsa*",
+    "**/id_ed25519*"
+  ]
 }
