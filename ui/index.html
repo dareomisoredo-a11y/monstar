@@ -3,6 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="monstar-token" content="">
+<meta name="monstar-proxy-port" content="">
+<meta name="monstar-proxy-key" content="">
+<meta name="monstar-preview-port" content="">
+<meta name="monstar-preview-key" content="">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Monstar</title>
 <link rel="stylesheet" href="vendor/xterm/xterm.css">
@@ -63,10 +67,13 @@
       <div class="transcript" id="transcript"></div>
 
       <div class="composer">
+        <div id="mentionPopup" class="mention-popup" hidden></div>
+        <div id="attachChips" class="attach-chips"></div>
         <textarea id="composerInput" rows="1" placeholder="Ask Monstar to build, fix, or explain…"></textarea>
+        <input type="file" id="attachInput" multiple hidden>
         <div class="composer-bar">
-          <button class="ghost" title="Attach">📎</button>
-          <button class="ghost" title="Mention file">@</button>
+          <button class="ghost" id="attachBtn" title="Attach files">📎</button>
+          <button class="ghost" id="mentionBtn" title="Mention a file">@</button>
           <span class="hint">Enter to send · Shift+Enter for newline</span>
           <span class="mode-pill" id="modePill">ask</span>
           <button class="send" id="sendBtn" title="Send">↑</button>
@@ -95,7 +102,22 @@
         </div>
 
         <div class="panel" data-panel="preview">
-          <div class="preview-empty">Preview appears here when a dev server is running.</div>
+          <div class="browser-bar">
+            <input id="previewUrl" type="text" placeholder="http://localhost:3000" spellcheck="false" autocomplete="off" />
+            <button id="previewGo" class="btn">Open</button>
+            <button id="previewReload" class="btn icon-only" title="Reload preview">⟳</button>
+          </div>
+          <div id="previewNotice" class="browser-notice" hidden></div>
+          <div id="previewEmpty" class="preview-empty">
+            <div class="preview-title" style="font-size:13px;color:var(--text);margin-bottom:6px">No local dev server detected</div>
+            <div>Start one on a common port (3000, 5173, 8000, 8080, 5000) and it will show up here.</div>
+            <div id="previewDetected" class="preview-ports"></div>
+            <div style="margin-top:14px">Or preview a workspace file:</div>
+            <select id="previewFileSelect" class="preview-file-select">
+              <option value="">Choose an HTML / Markdown file…</option>
+            </select>
+          </div>
+          <iframe id="previewFrame" title="Preview" hidden sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"></iframe>
         </div>
 
         <div class="panel" data-panel="browser">

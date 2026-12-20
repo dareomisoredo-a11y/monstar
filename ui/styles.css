@@ -400,6 +400,53 @@ select:focus { outline: none; border-color: var(--accent); }
 #terminal { flex: 1 1 auto; min-height: 0; padding: 6px 10px; }
 .xterm .xterm-viewport { background: transparent !important; }
 
+/* ---------- Composer extras (attachments + mentions) ---------- */
+.composer { position: relative; }
+.attach-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.attach-chips:empty { display: none; }
+.attach-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 11.5px; color: var(--text);
+  background: var(--bg-elev); border: 1px solid var(--border);
+  border-radius: 999px; padding: 3px 6px 3px 10px; max-width: 260px;
+}
+.attach-chip .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attach-chip .rm {
+  border: none; background: transparent; color: var(--muted);
+  cursor: pointer; font-size: 13px; line-height: 1; padding: 0 3px;
+}
+.attach-chip .rm:hover { color: var(--err); }
+.mention-popup {
+  position: absolute; left: 18px; bottom: calc(100% - 6px);
+  width: min(420px, calc(100% - 36px)); max-height: 240px; overflow-y: auto;
+  background: var(--bg-elev); border: 1px solid var(--border-strong);
+  border-radius: var(--radius); box-shadow: var(--shadow); padding: 5px; z-index: 40;
+}
+.mention-popup[hidden] { display: none; }
+.mention-item {
+  display: flex; align-items: center; gap: 7px; padding: 6px 9px;
+  border-radius: 7px; font-size: 12px; color: var(--text); cursor: pointer;
+  font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.mention-item.active, .mention-item:hover { background: var(--bg-hover); color: var(--text-strong); }
+.mention-empty { padding: 8px 10px; font-size: 12px; color: var(--faint); }
+
+/* ---------- Preview extras ---------- */
+#previewFrame { flex: 1 1 auto; min-height: 0; width: 100%; border: none; background: #fff; }
+#previewFrame[hidden] { display: none; }
+.preview-empty { display: flex; flex-direction: column; align-items: center; gap: 4px; line-height: 1.55; }
+.preview-empty[hidden] { display: none; }
+.preview-ports { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 10px; }
+.preview-file-select {
+  margin-top: 8px; max-width: 280px;
+  background: var(--bg-elev); color: var(--text); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); padding: 6px 10px; font-size: 12px; outline: none;
+}
+
+/* ---------- Terminal extras ---------- */
+.term-title { cursor: pointer; }
+.term-title:hover { color: var(--text); }
+
 /* ---------- Collapsed panels ---------- */
 .app.hide-sidebar .sidebar,
 .app.hide-sidebar .resizer[data-resize="sidebar"] { display: none; }

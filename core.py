@@ -186,17 +186,59 @@ def _auto_approve(_name, _args):
     return True
 
 
+def _never_stop():
+    return False
+
+
+def _noop_response(_resp):
+    pass
+
+
 class Agent:
     """Stateful agent session: conversation history + tool loop."""
 
-    def __init__(self, llm, permissions=None, approve=None, emit=None, max_retries=REPEAT_LIMIT):
+    def __init__(self, llm, permissions=None, approve=None, emit=None,
+                 max_retries=REPEAT_LIMIT, should_stop=None, on_response=None):
         self.llm = llm
         self.permissions = permissions or Permissions()
         self.approve = approve or _auto_approve
         self.emit = emit or _noop_emit
+        self.should_stop = should_stop or _never_stop
+        self.on_response = on_response or _noop_response
         self.max_retries = max(1, int(max_retries))
         self.messages = [{"role": "system", "content": SYSTEM_PROMPT}]
         self._turn_calls = {}
+
+    def _next_message(self):
+        """Ask the model for the next message, streaming deltas to emit().
+
+        Returns (message_dict, streamed_text_flag).
+        """
+        stream = getattr(self.llm, "stream_message", None)
+        if stream is None:
+            # Older/minimal LLM objects: one-shot fallback.
+            msg = self.llm.message(self.messages, tools=TOOLS)
+            reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+            if reasoning:
+                self.emit({"type": "reasoning", "text": str(reasoning)})
+            return msg, False
+
+        gen = stream(
+            self.messages,
+            tools=TOOLS,
+            should_stop=self.should_stop,
+            on_response=self.on_response,
+        )
+        while True:
+            try:
+                ev = next(gen)
+            except StopIteration as stop:
+                return stop.value, True
+            etype = ev.get("type")
+            if etype == "reasoning_delta":
+                self.emit({"type": "reasoning_delta", "text": ev.get("text") or ""})
+            elif etype == "text_delta":
+                self.emit({"type": "text_delta", "text": ev.get("text") or ""})
 
     def reset(self):
         self.messages = [{"role": "system", "content": SYSTEM_PROMPT}]
@@ -208,11 +250,7 @@ class Agent:
         self._turn_calls = {}
 
         for _ in range(MAX_STEPS_PER_TURN):
-            msg = self.llm.message(self.messages, tools=TOOLS)
-
-            reasoning = msg.get("reasoning_content") or msg.get("reasoning")
-            if reasoning:
-                self.emit({"type": "reasoning", "text": str(reasoning)})
+            msg, streamed = self._next_message()
 
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
@@ -223,7 +261,8 @@ class Agent:
                     if not self._handle_call(name, args, assistant_content=content):
                         return
                     continue
-                self.emit({"type": "text", "text": content})
+                if not streamed and content:
+                    self.emit({"type": "text", "text": content})
                 self.messages.append({"role": "assistant", "content": content})
                 return
 

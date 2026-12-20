@@ -40,6 +40,9 @@ import {
 
   let cmView = null;
   let term = null;
+  let termReady = null;
+  let termExited = true;
+  let termResizeTimer = null;
   let themeCompartment = null;
   let langCompartment = null;
 
@@ -130,8 +133,68 @@ import {
   }
 
   /* ======================================================================
-     Terminal (mock shell — real PTY is Phase 3)
+     Terminal (real zsh PTY in the workspace, streamed over SSE)
      ====================================================================== */
+  function termPost(path, body) {
+    return apiJSON(path, { method: "POST", body: body }).catch(function () { return null; });
+  }
+
+  function fitTerminal(sendResize) {
+    if (!term || !term._fitAddon) return;
+    try { term._fitAddon.fit(); } catch (e) { return; }
+    if (sendResize && !termExited && term.cols && term.rows) {
+      termPost("/api/terminal/resize", { cols: term.cols, rows: term.rows });
+    }
+  }
+
+  function connectTerminal() {
+    if (termReady) return termReady;
+    termExited = false;
+    termReady = (async function () {
+      try {
+        const res = await apiFetch("/api/terminal/stream");
+        if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = "";
+        (async function readLoop() {
+          try {
+            while (true) {
+              const chunk = await reader.read();
+              if (chunk.done) break;
+              buf += dec.decode(chunk.value, { stream: true });
+              let idx;
+              while ((idx = buf.indexOf("\n\n")) !== -1) {
+                const block = buf.slice(0, idx);
+                buf = buf.slice(idx + 2);
+                for (const line of block.split("\n")) {
+                  if (line.indexOf("data:") !== 0) continue;
+                  let ev;
+                  try { ev = JSON.parse(line.slice(5).trim()); } catch (e) { continue; }
+                  if (ev.type === "output" && ev.data) {
+                    term.write(ev.data);
+                  } else if (ev.type === "exit") {
+                    termReady = null;
+                    termExited = true;
+                    term.write("\r\n\x1b[2m[shell exited — press Enter to start a new shell]\x1b[0m\r\n");
+                  }
+                }
+              }
+            }
+          } catch (e) { /* aborted */ }
+          if (termReady) { termReady = null; termExited = true; }
+        })();
+        return true;
+      } catch (e) {
+        termReady = null;
+        termExited = true;
+        term.write("\r\n\x1b[31mCould not connect to the terminal server.\x1b[0m\r\n");
+        return false;
+      }
+    })();
+    return termReady;
+  }
+
   function initTerminal() {
     const host = $("terminal");
     if (!host || !window.Terminal) return;
@@ -147,38 +210,25 @@ import {
     term.open(host);
     try { fit.fit(); } catch (e) { /* ignore */ }
 
-    term.writeln("\x1b[2mMonstar terminal (mock — real PTY comes in a later phase)\x1b[0m");
-    term.write("~/Desktop/monstar $ ");
-    let buf = "";
-    const prompt = function () { term.write("~/Desktop/monstar $ "); };
-
-    function respond(cmd) {
-      const c = cmd.trim();
-      if (!c) { prompt(); return; }
-      if (c === "clear") { term.clear(); prompt(); return; }
-      if (c === "ls") {
-        term.writeln("agent.py  config.json  core.py  llm.py  permissions.py  server.py  tools.py  ui/");
-        prompt(); return;
-      }
-      if (c.indexOf("git status") === 0) {
-        term.writeln("On branch main");
-        term.writeln("nothing to commit (use the Changes tab for live diffs)");
-        prompt(); return;
-      }
-      if (c.indexOf("python3 server.py") === 0) {
-        term.writeln("\x1b[36mMonstar server: http://127.0.0.1:8123\x1b[0m");
-        prompt(); return;
-      }
-      term.writeln("zsh: command not found: " + c);
-      prompt();
-    }
-
     term.onData(function (data) {
-      if (data === "\r") { term.writeln(""); respond(buf); buf = ""; }
-      else if (data === "\u007f") { if (buf.length) { buf = buf.slice(0, -1); term.write("\b \b"); } }
-      else if (data === "\u0003") { term.writeln("^C"); buf = ""; prompt(); }
-      else if (data >= " " || data === "\t") { buf += data; term.write(data); }
+      if (termExited || !termReady) {
+        connectTerminal().then(function () {
+          termPost("/api/terminal/input", { data: data });
+        });
+        return;
+      }
+      termPost("/api/terminal/input", { data: data });
     });
+
+    term.onResize(function (size) {
+      if (termExited) return;
+      clearTimeout(termResizeTimer);
+      termResizeTimer = setTimeout(function () {
+        termPost("/api/terminal/resize", { cols: size.cols, rows: size.rows });
+      }, 80);
+    });
+
+    connectTerminal().then(function () { fitTerminal(true); });
   }
 
   /* ======================================================================
@@ -242,6 +292,22 @@ import {
      ====================================================================== */
   const INTERNET_KEY = "monstar-browser-internet";
   const ALLOW_KEY = "monstar-browser-allow";
+  const PROXY_PORT = (function () {
+    const m = document.querySelector('meta[name="monstar-proxy-port"]');
+    return m ? (parseInt(m.content, 10) || 0) : 0;
+  })();
+  const PROXY_KEY = (function () {
+    const m = document.querySelector('meta[name="monstar-proxy-key"]');
+    return m ? m.content.trim() : "";
+  })();
+  const PREVIEW_PORT = (function () {
+    const m = document.querySelector('meta[name="monstar-preview-port"]');
+    return m ? (parseInt(m.content, 10) || 0) : 0;
+  })();
+  const PREVIEW_KEY = (function () {
+    const m = document.querySelector('meta[name="monstar-preview-key"]');
+    return m ? m.content.trim() : "";
+  })();
 
   function initBrowser() {
     const input = $("browserUrl");
@@ -283,6 +349,16 @@ import {
       return host === "localhost" || host === "127.0.0.1" || host === "0.0.0.0" ||
         host === "::1" || host === "[::1]" || host.endsWith(".localhost");
     }
+    const tempAllow = new Set();
+
+    function hostAllowed(host) {
+      return isLocalHost(host) || tempAllow.has(host) || getAllowlist().indexOf(host) !== -1;
+    }
+
+    function proxiedUrl(url) {
+      if (!PROXY_PORT) return url;
+      return "http://127.0.0.1:" + PROXY_PORT + "/proxy?url=" + encodeURIComponent(url) + "&k=" + encodeURIComponent(PROXY_KEY);
+    }
 
     function resolve(raw) {
       const v = (raw || "").trim();
@@ -313,8 +389,14 @@ import {
       }
 
       if (/^(\.{0,2}\/)/.test(v) || /\.(html?|css|js|json|svg|png|jpe?g|gif|txt|md)(\?.*|#.*)?$/i.test(v)) {
-        try { return { ok: true, url: v, local: true, host: "", href: new URL(v, location.href).href }; }
-        catch (e) { return { ok: false, reason: "That URL isn't valid." }; }
+        try {
+          const u = new URL(v, location.href);
+          if (u.origin !== location.origin) {
+            // e.g. //example.com — that's an external site, not a local file.
+            return { ok: true, url: u.href, local: isLocalHost(u.hostname), host: u.hostname, href: u.href };
+          }
+          return { ok: true, url: v, local: true, host: "", href: u.href };
+        } catch (e) { return { ok: false, reason: "That URL isn't valid." }; }
       }
 
       if (/^[\w-]+(\.[\w-]+)*\.[a-z]{2,24}(:\d+)?(\/|\?|#|$)/i.test(v)) {
@@ -324,8 +406,13 @@ import {
         } catch (e) { return { ok: false, reason: "That URL isn't valid." }; }
       }
 
-      try { return { ok: true, url: v, local: true, host: "", href: new URL(v, location.href).href }; }
-      catch (e) { return { ok: false, reason: "That URL isn't valid." }; }
+      // Not a URL — let the user search the web instead of loading a 404.
+      const q = v.replace(/\s+/g, " ").slice(0, 140);
+      return {
+        ok: false,
+        search: q,
+        reason: '"' + q + '" isn\'t a web address. Type a site like example.com or a localhost address, or search the web instead.',
+      };
     }
 
     function clearNotice() {
@@ -359,18 +446,20 @@ import {
     }
     function load(resolved) {
       clearNotice();
-      frame.src = resolved.url;
-      lastLoaded = resolved.href || resolved.url;
+      const href = resolved.href || resolved.url;
+      const external = !resolved.local && /^https?:\/\//i.test(href);
+      frame.src = external ? proxiedUrl(href) : resolved.url;
+      lastLoaded = href;
       lastInput = resolved.url;
       input.value = resolved.url;
-      if (!resolved.local) {
-        showNotice("hint", "Loaded " + resolved.host + ". If the page stays blank, the site blocks embedding — use ↗ to open it in your browser.", [addButton("×", "ghost-sm", clearNotice)]);
+      if (external) {
+        showNotice("hint", "Loaded " + resolved.host + " through Monstar's page reader. Some sites may look simplified — ↗ opens the real site.", [addButton("×", "ghost-sm", clearNotice)]);
       }
     }
     function showBlockedOff(resolved) {
       pendingResolved = resolved;
       showNotice("warn", "Internet access is off. Local files and localhost still work. Allow " + resolved.host + " for this visit, or change it in Settings.", [
-        addButton("Allow once", "primary", function () { load(resolved); }),
+        addButton("Allow once", "primary", function () { tempAllow.add(resolved.host); load(resolved); }),
         addButton("Open Settings", "", openSettings),
         addButton("Open externally ↗", "", function () { window.open(resolved.href, "_blank", "noopener"); }),
       ]);
@@ -378,7 +467,7 @@ import {
     function showAsk(resolved) {
       pendingResolved = resolved;
       showNotice("ask", "Allow the browser panel to visit " + resolved.host + "?", [
-        addButton("Allow once", "primary", function () { load(resolved); }),
+        addButton("Allow once", "primary", function () { tempAllow.add(resolved.host); load(resolved); }),
         addButton("Always allow " + resolved.host, "", function () {
           const list = getAllowlist();
           if (list.indexOf(resolved.host) === -1) { list.push(resolved.host); saveAllowlist(list); }
@@ -391,13 +480,22 @@ import {
     function navigate(raw) {
       const r = resolve(raw);
       if (!r.ok) {
-        showNotice("warn", r.reason, [addButton("Dismiss", "", function () { clearNotice(); input.value = lastInput; })]);
+        const buttons = [];
+        if (r.search) {
+          buttons.push(addButton("Search the web ↗", "primary", function () {
+            window.open("https://duckduckgo.com/?q=" + encodeURIComponent(r.search), "_blank", "noopener");
+          }));
+        }
+        buttons.push(addButton("Dismiss", "", function () { clearNotice(); input.value = lastInput; }));
+        showNotice("warn", r.reason, buttons);
         return;
       }
       if (r.local) { load(r); return; }
       const mode = getMode();
-      if (mode === "off") { showBlockedOff(r); return; }
-      if (mode === "ask" && getAllowlist().indexOf(r.host) === -1) { showAsk(r); return; }
+      if (!hostAllowed(r.host)) {
+        if (mode === "off") { showBlockedOff(r); return; }
+        if (mode === "ask") { showAsk(r); return; }
+      }
       load(r);
     }
 
@@ -413,6 +511,7 @@ import {
       modeSelect.value = getMode();
       modeSelect.addEventListener("change", function () {
         localStorage.setItem(INTERNET_KEY, modeSelect.value);
+        tempAllow.clear();
         clearNotice();
       });
     }
@@ -426,6 +525,206 @@ import {
       }
     });
     renderAllowRow();
+  }
+
+  /* ======================================================================
+     Preview panel: local dev servers + workspace HTML / Markdown files
+     ====================================================================== */
+  function populatePreviewFiles() {
+    const sel = $("previewFileSelect");
+    if (!sel) return;
+    const keep = sel.value;
+    const files = state.tree.filter(function (n) {
+      return n.type === "file" &&
+        /\.(html?|md|markdown)$/i.test(n.name) &&
+        n.path.indexOf(".monstar/") !== 0 &&
+        n.path.indexOf("vendor/") === -1;
+    }).map(function (n) { return n.path; });
+    sel.innerHTML = "";
+    const first = document.createElement("option");
+    first.value = "";
+    first.textContent = "Choose an HTML / Markdown file…";
+    sel.appendChild(first);
+    files.forEach(function (p) {
+      const o = document.createElement("option");
+      o.value = p;
+      o.textContent = p;
+      sel.appendChild(o);
+    });
+    if (keep && files.indexOf(keep) !== -1) sel.value = keep;
+  }
+
+  function initPreview() {
+    const input = $("previewUrl");
+    const go = $("previewGo");
+    const reload = $("previewReload");
+    const frame = $("previewFrame");
+    const empty = $("previewEmpty");
+    const detectedHost = $("previewDetected");
+    const fileSel = $("previewFileSelect");
+    const notice = $("previewNotice");
+    if (!input || !go || !reload || !frame) return;
+
+    let current = null;
+
+    function setEmpty(show) {
+      if (empty) empty.hidden = !show;
+      frame.hidden = show;
+    }
+
+    function showPreviewNotice(msg) {
+      if (!notice) return;
+      if (!msg) {
+        notice.hidden = true;
+        notice.innerHTML = "";
+        return;
+      }
+      notice.hidden = false;
+      notice.className = "browser-notice warn";
+      notice.innerHTML = "";
+      const span = document.createElement("span");
+      span.textContent = msg;
+      const btn = document.createElement("button");
+      btn.className = "btn";
+      btn.textContent = "Dismiss";
+      btn.addEventListener("click", function () { notice.hidden = true; });
+      notice.appendChild(span);
+      notice.appendChild(btn);
+    }
+
+    function normalize(raw) {
+      const v = (raw || "").trim();
+      if (!v) return null;
+      if (/^\d{2,5}$/.test(v)) return "http://localhost:" + v + "/";
+      if (/^(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/.*)?$/i.test(v)) {
+        try { return new URL("http://" + v).href; } catch (e) { return null; }
+      }
+      if (/^https?:\/\//i.test(v)) {
+        try { return new URL(v).href; } catch (e) { return null; }
+      }
+      if (/^[a-z0-9.-]+\.(local|test|internal)(:\d+)?(\/.*)?$/i.test(v)) {
+        try { return new URL("http://" + v).href; } catch (e) { return null; }
+      }
+      return null;
+    }
+
+    function previewMarkdown(path) {
+      const lower = path.toLowerCase();
+      if (!(lower.endsWith(".md") || lower.endsWith(".markdown"))) return false;
+      apiJSON("/api/file?path=" + encodeURIComponent(path)).then(function (data) {
+        const dark = root.getAttribute("data-theme") === "dark";
+        const css = dark
+          ? "body{margin:0;padding:22px 26px;background:#181817;color:#e8e8e6;font:14px/1.65 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}a{color:#6cb3ff}code,pre{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;background:#222220;border-radius:5px}pre{padding:10px 12px;overflow:auto}code{padding:1px 4px}pre code{padding:0;background:none}h1,h2,h3{line-height:1.3}blockquote{margin:0;padding-left:12px;border-left:3px solid #3a3a37;color:#a3a3a0}table{border-collapse:collapse}th,td{border:1px solid #3a3a37;padding:5px 9px}"
+          : "body{margin:0;padding:22px 26px;background:#ffffff;color:#1f2023;font:14px/1.65 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}a{color:#0068d6}code,pre{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;background:#f2f2f0;border-radius:5px}pre{padding:10px 12px;overflow:auto}code{padding:1px 4px}pre code{padding:0;background:none}h1,h2,h3{line-height:1.3}blockquote{margin:0;padding-left:12px;border-left:3px solid #d8d8d4;color:#666}table{border-collapse:collapse}th,td{border:1px solid #d8d8d4;padding:5px 9px}";
+        frame.removeAttribute("src");
+        frame.srcdoc = "<!doctype html><html><head><meta charset='utf-8'><style>" + css +
+          "</style></head><body>" + renderMarkdown(data.content || "") + "</body></html>";
+        current = { kind: "md", path: path };
+        input.value = path;
+        if (fileSel) fileSel.value = path;
+        setEmpty(false);
+      }).catch(function (e) {
+        showPreviewNotice("Could not preview " + path + ": " + (e.message || e));
+      });
+      return true;
+    }
+
+    function loadFile(path) {
+      showPreviewNotice("");
+      if (previewMarkdown(path)) return;
+      if (!PREVIEW_PORT || !PREVIEW_KEY) {
+        showPreviewNotice("File preview needs the local preview server. Restart server.py and reload this page.");
+        return;
+      }
+      const encodedPath = path.split("/").map(encodeURIComponent).join("/");
+      const url = "http://127.0.0.1:" + PREVIEW_PORT + "/preview/" +
+        encodeURIComponent(PREVIEW_KEY) + "/" + encodedPath;
+      current = { kind: "file", path: path };
+      input.value = path;
+      if (fileSel) fileSel.value = path;
+      frame.removeAttribute("srcdoc");
+      frame.src = url;
+      setEmpty(false);
+    }
+
+    function loadUrl(url) {
+      showPreviewNotice("");
+      current = { kind: "url", url: url };
+      input.value = url;
+      frame.removeAttribute("srcdoc");
+      frame.src = url;
+      setEmpty(false);
+    }
+
+    function reloadPreview() {
+      if (!current) { detect(true); return; }
+      if (current.kind === "url") {
+        const url = current.url;
+        frame.src = "about:blank";
+        setTimeout(function () {
+          if (current && current.kind === "url") frame.src = url;
+        }, 60);
+      } else {
+        loadFile(current.path);
+      }
+    }
+
+    async function detect(auto) {
+      let ports = [];
+      try {
+        const data = await apiJSON("/api/preview/detect");
+        ports = data.ports || [];
+        state.previewPorts = ports;
+      } catch (e) { ports = []; }
+      if (detectedHost) {
+        detectedHost.innerHTML = "";
+        ports.forEach(function (p) {
+          const b = document.createElement("button");
+          b.className = "btn";
+          b.textContent = "localhost:" + p;
+          b.addEventListener("click", function () { loadUrl("http://localhost:" + p + "/"); });
+          detectedHost.appendChild(b);
+        });
+      }
+      if (empty) {
+        const titleEl = empty.querySelector(".preview-title");
+        if (titleEl) titleEl.textContent = ports.length ? "Local dev server detected" : "No local dev server detected";
+      }
+      if (auto && !current && ports.length) {
+        const panel = document.querySelector('.panel[data-panel="preview"]');
+        if (panel && panel.classList.contains("active")) {
+          loadUrl("http://localhost:" + ports[0] + "/");
+        }
+      }
+    }
+
+    go.addEventListener("click", function () {
+      const v = input.value.trim();
+      if (!v) return;
+      if (/\.(html?|md|markdown)$/i.test(v) && !/^[a-z][a-z0-9+.-]*:/i.test(v)) {
+        loadFile(v.replace(/^\.\//, ""));
+        return;
+      }
+      const url = normalize(v);
+      if (!url) {
+        showPreviewNotice("Enter a localhost URL like localhost:3000, a port number, or a workspace .html/.md file.");
+        return;
+      }
+      loadUrl(url);
+    });
+    input.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") { e.preventDefault(); go.click(); }
+    });
+    reload.addEventListener("click", reloadPreview);
+    if (fileSel) fileSel.addEventListener("change", function () {
+      if (fileSel.value) loadFile(fileSel.value);
+    });
+    document.addEventListener("monstar:tab", function (e) {
+      if (e.detail === "preview") detect(true);
+    });
+
+    populatePreviewFiles();
+    detect(true);
   }
 
   /* ======================================================================
@@ -447,6 +746,8 @@ import {
     approvals: {},
     tree: [],
     currentFile: null,
+    attachments: [],
+    previewPorts: [],
   };
 
   async function apiFetch(path, opts) {
@@ -534,6 +835,61 @@ import {
     if (!state.turn) state.turn = { userEl: null, aiBody: null };
     if (!state.turn.aiBody) state.turn.aiBody = createAssistantBubble();
     return state.turn.aiBody;
+  }
+
+  // Finish any live streaming text/reasoning blocks for the current turn:
+  // render the accumulated Markdown once and let the thinking block settle.
+  function finalizeStreaming() {
+    const t = state.turn;
+    if (!t) return;
+    if (t.streamReasoning) {
+      t.streamReasoning.el.classList.remove("streaming");
+      t.streamReasoning.el.classList.add("done");
+      t.streamReasoning = null;
+    }
+    if (t.streamText) {
+      const block = t.streamText;
+      t.streamText = null;
+      block.el.classList.remove("streaming");
+      if (block.raw && block.raw.trim()) {
+        block.el.classList.add("done");
+        block.el.innerHTML = renderMarkdown(block.raw);
+      } else {
+        block.el.remove();
+      }
+    }
+  }
+
+  function handleDelta(kind, text) {
+    if (!text) return;
+    const body = ensureLiveAssistant();
+    const t = state.turn;
+    if (kind === "reasoning") {
+      if (!t.streamReasoning) {
+        const div = document.createElement("div");
+        div.className = "thinking streaming";
+        div.innerHTML = '<div class="thinking-head"><span class="pulse"></span> Thinking</div><div class="thinking-body"></div>';
+        body.appendChild(div);
+        t.streamReasoning = { el: div, bodyEl: div.querySelector(".thinking-body"), raw: "" };
+      }
+      t.streamReasoning.raw += text;
+      t.streamReasoning.bodyEl.textContent = t.streamReasoning.raw;
+    } else {
+      if (t.streamReasoning) {
+        t.streamReasoning.el.classList.remove("streaming");
+        t.streamReasoning.el.classList.add("done");
+        t.streamReasoning = null;
+      }
+      if (!t.streamText) {
+        const div = document.createElement("div");
+        div.className = "md streaming";
+        body.appendChild(div);
+        t.streamText = { el: div, raw: "" };
+      }
+      t.streamText.raw += text;
+      t.streamText.el.textContent = t.streamText.raw;
+    }
+    scrollToBottom();
   }
 
   function appendUserElement(text) {
@@ -910,11 +1266,11 @@ import {
       }
       if (t.userEl) t.userEl.remove();
     }
+    if (!transcript.querySelector(".msg")) showEmptyState();
     const note = document.createElement("div");
     note.className = "run-note";
     note.textContent = "Turn cancelled — nothing was saved.";
     transcript.appendChild(note);
-    if (!transcript.querySelector(".msg")) showEmptyState();
     scrollToBottom();
     finishTurn(false);
     loadSessions().catch(function () { /* ignore */ });
@@ -922,15 +1278,26 @@ import {
 
   function handleEvent(ev) {
     const type = ev && ev.type;
+    if (type === "reasoning_delta") {
+      handleDelta("reasoning", ev.text || "");
+      return;
+    }
+    if (type === "text_delta") {
+      handleDelta("text", ev.text || "");
+      return;
+    }
     if (type === "reasoning") {
+      finalizeStreaming();
       appendReasoningToBody(ensureLiveAssistant(), ev.text || "");
       return;
     }
     if (type === "text") {
+      finalizeStreaming();
       appendTextToBody(ensureLiveAssistant(), ev.text || "");
       return;
     }
     if (type === "tool_call") {
+      finalizeStreaming();
       const body = ensureLiveAssistant();
       const card = createToolCard(ev.name, ev.args || {});
       body.appendChild(card);
@@ -952,6 +1319,7 @@ import {
       return;
     }
     if (type === "approval_needed") {
+      finalizeStreaming();
       attachApprovalCard(ev);
       return;
     }
@@ -976,6 +1344,7 @@ import {
       return;
     }
     if (type === "error") {
+      finalizeStreaming();
       const note = document.createElement("div");
       note.className = "run-note err";
       note.textContent = "Error: " + (ev.message || "unknown error");
@@ -989,6 +1358,7 @@ import {
       return;
     }
     if (type === "done") {
+      finalizeStreaming();
       finishTurn(true);
       return;
     }
@@ -1075,15 +1445,190 @@ import {
   }
 
   /* ======================================================================
-     Composer
+     Composer: text + attachments + @ file mentions
      ====================================================================== */
+  function renderAttachChips() {
+    const host = $("attachChips");
+    if (!host) return;
+    host.innerHTML = "";
+    state.attachments.forEach(function (a, idx) {
+      const chip = document.createElement("div");
+      chip.className = "attach-chip";
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "name";
+      nameSpan.textContent = a.name;
+      nameSpan.title = a.path;
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "rm";
+      rm.title = "Remove";
+      rm.textContent = "×";
+      rm.addEventListener("click", function () {
+        state.attachments.splice(idx, 1);
+        renderAttachChips();
+      });
+      chip.appendChild(nameSpan);
+      chip.appendChild(rm);
+      host.appendChild(chip);
+    });
+  }
+
+  function composerError(msg) {
+    const host = $("attachChips");
+    if (!host) return;
+    const err = document.createElement("div");
+    err.className = "attach-chip";
+    err.style.color = "var(--err)";
+    err.textContent = msg;
+    host.appendChild(err);
+    setTimeout(function () { err.remove(); }, 4500);
+  }
+
+  function readFileBase64(file) {
+    return new Promise(function (resolve, reject) {
+      const fr = new FileReader();
+      fr.onload = function () {
+        const s = String(fr.result || "");
+        const i = s.indexOf(",");
+        resolve(i >= 0 ? s.slice(i + 1) : "");
+      };
+      fr.onerror = function () { reject(new Error("could not read " + file.name)); };
+      fr.readAsDataURL(file);
+    });
+  }
+
+  async function uploadAttachments(fileList) {
+    const files = Array.from(fileList || []);
+    for (const file of files) {
+      if (file.size > 20 * 1024 * 1024) {
+        composerError(file.name + " is too large (limit 20 MB)");
+        continue;
+      }
+      try {
+        const data = await readFileBase64(file);
+        const res = await apiJSON("/api/upload", { method: "POST", body: { name: file.name, data: data } });
+        state.attachments.push({ name: res.name, path: res.path, size: res.size });
+        renderAttachChips();
+      } catch (e) {
+        composerError("Upload failed: " + (e.message || e));
+      }
+    }
+  }
+
+  const mention = { open: false, items: [], index: 0 };
+  let mentionBlurTimer = null;
+
+  function hideMention() {
+    mention.open = false;
+    mention.items = [];
+    mention.index = 0;
+    const popup = $("mentionPopup");
+    if (popup) { popup.hidden = true; popup.innerHTML = ""; }
+  }
+
+  function mentionContext(input) {
+    if (input.selectionStart !== input.selectionEnd) return null;
+    const caret = input.selectionStart == null ? input.value.length : input.selectionStart;
+    const before = input.value.slice(0, caret);
+    const m = /(^|\s)@([^\s@]*)$/.exec(before);
+    if (!m) return null;
+    return { start: m.index + m[1].length, end: caret, query: m[2] || "" };
+  }
+
+  function renderMention() {
+    const popup = $("mentionPopup");
+    if (!popup || !mention.open) return;
+    popup.hidden = false;
+    popup.innerHTML = "";
+    mention.items.forEach(function (path, i) {
+      const row = document.createElement("div");
+      row.className = "mention-item" + (i === mention.index ? " active" : "");
+      row.textContent = path;
+      row.title = path;
+      row.addEventListener("mousedown", function (e) {
+        e.preventDefault();
+        applyMention(i);
+      });
+      popup.appendChild(row);
+      if (i === mention.index) {
+        try { row.scrollIntoView({ block: "nearest" }); } catch (e) { /* ignore */ }
+      }
+    });
+  }
+
+  function updateMention() {
+    const input = $("composerInput");
+    const popup = $("mentionPopup");
+    if (!input || !popup) return;
+    const ctx = mentionContext(input);
+    if (!ctx) { hideMention(); return; }
+    const q = ctx.query.toLowerCase();
+    const files = state.tree.filter(function (n) {
+      return n.type === "file" && n.path.indexOf(".monstar/") !== 0;
+    });
+    const scored = [];
+    files.forEach(function (f) {
+      const p = f.path.toLowerCase();
+      const base = f.name.toLowerCase();
+      let score = -1;
+      if (!q) score = 10;
+      else if (base === q) score = 0;
+      else if (base.indexOf(q) === 0) score = 1;
+      else if (p.indexOf(q) === 0) score = 2;
+      else if (base.indexOf(q) !== -1) score = 3;
+      else if (p.indexOf(q) !== -1) score = 4;
+      if (score >= 0) scored.push({ path: f.path, score: score });
+    });
+    scored.sort(function (a, b) {
+      return a.score - b.score || a.path.length - b.path.length ||
+        (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+    });
+    mention.items = scored.slice(0, 12).map(function (s) { return s.path; });
+    mention.index = 0;
+    mention.open = true;
+    if (!mention.items.length) {
+      popup.hidden = false;
+      popup.innerHTML = '<div class="mention-empty">No workspace files match "' + escapeHtml(ctx.query) + '"</div>';
+      return;
+    }
+    renderMention();
+  }
+
+  function applyMention(i) {
+    const input = $("composerInput");
+    if (!input) return;
+    const item = mention.items[i];
+    if (item === undefined) { hideMention(); return; }
+    const ctx = mentionContext(input);
+    if (!ctx) { hideMention(); return; }
+    const before = input.value.slice(0, ctx.start);
+    const after = input.value.slice(ctx.end);
+    const inserted = "@" + item + " ";
+    input.value = before + inserted + after;
+    const pos = before.length + inserted.length;
+    try { input.setSelectionRange(pos, pos); } catch (e) { /* ignore */ }
+    hideMention();
+    input.focus();
+    input.dispatchEvent(new Event("input"));
+  }
+
   async function sendMessage() {
     if (state.running || !state.activeId) return;
     const input = $("composerInput");
-    const text = input.value.trim();
-    if (!text) return;
+    const raw = input.value.trim();
+    const attachments = state.attachments.slice();
+    if (!raw && !attachments.length) return;
+
+    let text = raw || "See the attached file(s).";
+    if (attachments.length) {
+      text += "\n\nAttached files:\n" + attachments.map(function (a) { return "- " + a.path; }).join("\n");
+    }
+
     input.value = "";
     input.style.height = "auto";
+    hideMention();
+    state.attachments = [];
+    renderAttachChips();
 
     const userEl = appendUserElement(text);
     state.turn = { userEl: userEl, aiBody: null };
@@ -1095,6 +1640,11 @@ import {
       await apiJSON("/api/sessions/" + state.activeId + "/chat", { method: "POST", body: { text: text } });
       consumeStream(state.activeId, 0);
     } catch (e) {
+      if (!input.value) input.value = raw;
+      if (attachments.length) {
+        state.attachments = attachments.concat(state.attachments);
+        renderAttachChips();
+      }
       const note = document.createElement("div");
       note.className = "run-note err";
       note.textContent = "Could not send: " + e.message;
@@ -1118,6 +1668,51 @@ import {
     input.addEventListener("input", function () {
       input.style.height = "auto";
       input.style.height = Math.min(input.scrollHeight, 160) + "px";
+      updateMention();
+    });
+    input.addEventListener("blur", function () {
+      clearTimeout(mentionBlurTimer);
+      mentionBlurTimer = setTimeout(hideMention, 120);
+    });
+    input.addEventListener("focus", function () { clearTimeout(mentionBlurTimer); });
+    input.addEventListener("click", function () { updateMention(); });
+    input.addEventListener("keyup", function (e) {
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End") updateMention();
+    });
+
+    input.addEventListener("keydown", function (e) {
+      if (mention.open && mention.items.length) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          mention.index = (mention.index + 1) % mention.items.length;
+          renderMention();
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          mention.index = (mention.index - 1 + mention.items.length) % mention.items.length;
+          renderMention();
+          return;
+        }
+        if (e.key === "Enter" || e.key === "Tab") {
+          e.preventDefault();
+          applyMention(mention.index);
+          return;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          hideMention();
+          return;
+        }
+      } else if (mention.open && e.key === "Escape") {
+        e.preventDefault();
+        hideMention();
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        if (!state.running) sendMessage();
+      }
     });
 
     sendBtn.addEventListener("click", function () {
@@ -1125,12 +1720,36 @@ import {
       else sendMessage();
     });
 
-    input.addEventListener("keydown", function (e) {
-      if (e.key === "Enter" && !e.shiftKey) {
-        e.preventDefault();
-        if (!state.running) sendMessage();
-      }
-    });
+    const attachBtn = $("attachBtn");
+    const attachInput = $("attachInput");
+    if (attachBtn && attachInput) {
+      attachBtn.addEventListener("click", function () {
+        attachInput.value = "";
+        attachInput.click();
+      });
+      attachInput.addEventListener("change", function () {
+        if (attachInput.files && attachInput.files.length) uploadAttachments(attachInput.files);
+      });
+    }
+
+    const mentionBtn = $("mentionBtn");
+    if (mentionBtn) {
+      mentionBtn.addEventListener("click", function () {
+        const start = input.selectionStart == null ? input.value.length : input.selectionStart;
+        const end = input.selectionEnd == null ? start : input.selectionEnd;
+        const before = input.value.slice(0, start);
+        const needsSpace = before.length > 0 && !/\s$/.test(before);
+        const insert = (needsSpace ? " " : "") + "@";
+        input.value = before + insert + input.value.slice(end);
+        const pos = before.length + insert.length;
+        input.focus();
+        try { input.setSelectionRange(pos, pos); } catch (e) { /* ignore */ }
+        input.dispatchEvent(new Event("input"));
+        clearTimeout(mentionBlurTimer);
+        updateMention();
+      });
+    }
+    renderAttachChips();
   }
 
   /* ======================================================================
@@ -1206,6 +1825,7 @@ import {
     const data = await apiJSON("/api/tree");
     state.tree = data.entries || [];
     renderTree();
+    populatePreviewFiles();
   }
 
   async function openFile(path) {
@@ -1387,6 +2007,7 @@ import {
     initResizers();
     initTabs();
     initBrowser();
+    initPreview();
     initEditor();
     initComposer();
     initModeControls();
@@ -1401,6 +2022,7 @@ import {
     document.addEventListener("monstar:tab", function (e) {
       if (e.detail === "changes") refreshDiff();
       if (e.detail === "files" && cmView) cmView.requestMeasure();
+      if (e.detail === "files") refreshTree().catch(function () { /* ignore */ });
     });
 
     const newBtn = $("newSessionBtn");
